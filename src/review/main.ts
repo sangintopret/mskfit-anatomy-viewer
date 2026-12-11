@@ -17,6 +17,7 @@ import {torsoFiberProfile} from './torsoFiberProfiles';
 import {segmentalFiberProfile,segmentalComponentPositions} from './segmentalFiberProfiles';
 import {emitViewerSelection} from './selectionBridge';
 import {createFrameScheduler} from './renderScheduler';
+import {VIEWER_READY_EVENT,resolveFocusCommand,focusOpacity,type ResolvedFocus,type ViewerFocusSession} from './focusBridge';
 import './review.css';
 const el=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
 const button=(id:string)=>el<HTMLButtonElement>(id),input=(id:string)=>el<HTMLInputElement>(id);
@@ -75,8 +76,8 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
   const draw=scheduler.draw;
   const meshes=new Map<string,THREE.Mesh<THREE.BufferGeometry,THREE.MeshStandardMaterial[]>>();
   const pilotMaterials=new Map<string,{plain:THREE.MeshStandardMaterial;detail:THREE.MeshStandardMaterial}>();
-  let observer:ResizeObserver|undefined;
-  const cleanup=()=>{scheduler.dispose();observer?.disconnect();controls.dispose();const materials=new Set<THREE.Material>();for(const mesh of meshes.values()){mesh.geometry.dispose();mesh.material.forEach(m=>materials.add(m));}for(const pair of pilotMaterials.values()){materials.add(pair.plain);materials.add(pair.detail);}materials.forEach(m=>m.dispose());renderer.dispose();renderer.domElement.remove();};
+  let observer:ResizeObserver|undefined,sessionAlive=true;
+  const cleanup=()=>{sessionAlive=false;scheduler.dispose();observer?.disconnect();controls.dispose();const materials=new Set<THREE.Material>();for(const mesh of meshes.values()){mesh.geometry.dispose();mesh.material.forEach(m=>materials.add(m));}for(const pair of pilotMaterials.values()){materials.add(pair.plain);materials.add(pair.detail);}materials.forEach(m=>m.dispose());renderer.dispose();renderer.domElement.remove();};
   try{
     for(let i=0;i<items.length;i++){
       const item=items[i],geometry=new THREE.BufferGeometry();
@@ -100,36 +101,66 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
     }
     let state=initial(),subset=items,view='front',panning=false;
     const byName=new Map(items.map(i=>[i.name,i]));
-    const notifySelection=()=>emitViewerSelection(window,hashes.model,state.selected?byName.get(state.selected)!:null);
+    let focused:ResolvedFocus|null=null,focusContext:Item[]=[];
+    let savedCamera:{position:THREE.Vector3;target:THREE.Vector3;min:number;max:number;view:string;regionId:string}|null=null;
+    const selectedName=()=>focused?focused.primary:state.selected;
+    const shownSubset=()=>focused?focusContext:subset;
+    const notifySelection=()=>{const name=selectedName();emitViewerSelection(window,hashes.model,name?byName.get(name)!:null);};
+    const focusChanged=()=>window.dispatchEvent(new CustomEvent('mskfit:anatomy-focus',{detail:!!focused}));
+
     const resize=draw;
-    const fit=()=>{const box=new THREE.Box3();for(const i of subset){const m=meshes.get(i.name)!;m.updateMatrixWorld(true);box.union(m.geometry.boundingBox!.clone().applyMatrix4(m.matrixWorld));}const center=box.getCenter(new THREE.Vector3()),radius=box.getSize(new THREE.Vector3()).length()/2;const vectors:Record<string,THREE.Vector3>={front:new THREE.Vector3(0,0,1),back:new THREE.Vector3(0,0,-1),left:new THREE.Vector3(1,0,0),right:new THREE.Vector3(-1,0,0)};const aspect=host.clientWidth>0&&host.clientHeight>0?host.clientWidth/host.clientHeight:camera.aspect;const fov=Math.min(THREE.MathUtils.degToRad(40),2*Math.atan(Math.tan(THREE.MathUtils.degToRad(20))*aspect));camera.position.copy(center).addScaledVector(vectors[view],radius/Math.sin(fov/2)*1.08);controls.target.copy(center);controls.minDistance=radius*.12;controls.maxDistance=radius*12;controls.update();draw();};
+    const fit=()=>{const box=new THREE.Box3();for(const i of (focused?items.filter(i=>focused!.names.has(i.name)):subset)){const m=meshes.get(i.name)!;m.updateMatrixWorld(true);box.union(m.geometry.boundingBox!.clone().applyMatrix4(m.matrixWorld));}const center=box.getCenter(new THREE.Vector3()),radius=box.getSize(new THREE.Vector3()).length()/2;const vectors:Record<string,THREE.Vector3>={front:new THREE.Vector3(0,0,1),back:new THREE.Vector3(0,0,-1),left:new THREE.Vector3(1,0,0),right:new THREE.Vector3(-1,0,0)};const aspect=host.clientWidth>0&&host.clientHeight>0?host.clientWidth/host.clientHeight:camera.aspect;const fov=Math.min(THREE.MathUtils.degToRad(40),2*Math.atan(Math.tan(THREE.MathUtils.degToRad(20))*aspect));camera.position.copy(center).addScaledVector(vectors[view],radius/Math.sin(fov/2)*1.08);controls.target.copy(center);controls.minDistance=radius*.12;controls.maxDistance=radius*12;controls.update();draw();};
     const layerHost=el('layers');
-    for(const kind of kinds){const l=document.createElement('label'),check=document.createElement('input'),swatch=document.createElement('span'),caption=document.createElement('span');check.type='checkbox';check.checked=true;check.id='layer-'+kind;swatch.style.background=colors[kind];caption.style.width='auto';caption.id='count-'+kind;l.append(check,swatch,caption);layerHost.append(l);check.onchange=()=>{if(check.checked)state.layers.add(kind);else state.layers.delete(kind);refresh();};}
+    for(const kind of kinds){const l=document.createElement('label'),check=document.createElement('input'),swatch=document.createElement('span'),caption=document.createElement('span');check.type='checkbox';check.checked=true;check.id='layer-'+kind;swatch.style.background=colors[kind];caption.style.width='auto';caption.id='count-'+kind;l.append(check,swatch,caption);layerHost.append(l);check.onchange=()=>{if(focused)return;if(check.checked)state.layers.add(kind);else state.layers.delete(kind);refresh();};}
     const regionSelect=el<HTMLSelectElement>('region');for(const option of regionOptions){const opt=document.createElement('option');opt.value=option.id;opt.textContent=option.label;regionSelect.append(opt);}
-    function pick(name:string|null){state=select(state,name,name?byName.get(name)!.kind:null);refresh();notifySelection();}
-    function toggle(name:string){if(state.hidden.has(name))state.hidden.delete(name);else state.hidden.add(name);refresh();}
+    function pick(name:string|null){
+      if(focused){if(name&&!focused.names.has(name))return;focused={...focused,primary:name};}
+      else state=select(state,name,name?byName.get(name)!.kind:null);
+      refresh();notifySelection();
+    }
+    function toggle(name:string){if(focused)return;if(state.hidden.has(name))state.hidden.delete(name);else state.hidden.add(name);refresh();}
+    const restoreLabel=button('restore').textContent;
     function refresh(updateList=true){
-      const active=new Set(subset.map(i=>i.name));for(const item of items){const m=meshes.get(item.name)!,alpha=active.has(item.name)?opacity(item,state):0;m.visible=alpha>0;for(const [index,mat] of m.material.entries()){mat.opacity=alpha;mat.color.set(index===1?colors.tendon:state.selected===item.name?'#ffcb50':colors[item.kind]);const transparent=alpha>0&&alpha<1;if(mat.transparent!==transparent){mat.transparent=transparent;mat.depthWrite=!transparent;mat.needsUpdate=true;}}}
-      for(const k of kinds){input('layer-'+k).checked=state.layers.has(k);el('count-'+k).textContent=labels[k]+' ('+subset.filter(i=>i.kind===k).length+')';}
-      const chosen=state.selected?byName.get(state.selected):undefined;el('selection').textContent=chosen?displayName(chosen.name):'Pilih struktur';el('detail').textContent=chosen?labels[chosen.kind]+' | '+reviewIdentityText(chosen.name,chosen.legacyId)+' | '+(meshes.get(chosen.name)!.visible?'Terlihat':'Tidak terlihat'):'';
+      const visibleSubset=shownSubset(),chosenName=selectedName();
+      const active=new Set(visibleSubset.map(i=>i.name));for(const item of items){const m=meshes.get(item.name)!,alpha=active.has(item.name)?(focused?focusOpacity(item,focused,state.layers.has('bone'),state.hidden):opacity(item,state)):0;m.visible=alpha>0;for(const [index,mat] of m.material.entries()){mat.opacity=alpha;mat.color.set(index===1?colors.tendon:chosenName===item.name?'#ffcb50':focused?.names.has(item.name)?'#4bb8b0':colors[item.kind]);const transparent=alpha>0&&alpha<1;if(mat.transparent!==transparent){mat.transparent=transparent;mat.depthWrite=!transparent;mat.needsUpdate=true;}}}
+      for(const k of kinds){const layer=input('layer-'+k);layer.checked=focused?(k==='muscle'||k==='bone'&&state.layers.has(k)):state.layers.has(k);layer.disabled=!!focused;el('count-'+k).textContent=labels[k]+' ('+visibleSubset.filter(i=>i.kind===k).length+')';}
+      const chosen=chosenName?byName.get(chosenName):undefined;el('selection').textContent=chosen?displayName(chosen.name):'Pilih struktur';el('detail').textContent=chosen?labels[chosen.kind]+' | '+reviewIdentityText(chosen.name,chosen.legacyId)+' | '+(meshes.get(chosen.name)!.visible?'Terlihat':'Tidak terlihat'):'';
       el('fiber-status').textContent=chosen?(pilotMaterials.has(chosen.name)?'Otot ini termasuk uji serat visual.':'Otot/struktur ini belum memakai material serat uji.'):'Uji pada '+pilotMaterials.size+' mesh otot kanan/kiri.';
-      button('isolate').disabled=!chosen;button('hide').disabled=!chosen;button('isolate').textContent=state.isolated?'Keluar isolasi':'Isolasi';button('hide').textContent=chosen&&state.hidden.has(chosen.name)?'Show':'Hide';el('percent').textContent=state.transparency+'%';input('opacity').value=String(state.transparency);
+      button('isolate').disabled=!!focused||!chosen;button('hide').disabled=!!focused||!chosen;regionSelect.disabled=!!focused;input('search').disabled=!!focused;input('opacity').disabled=!!focused;button('restore').textContent=focused?'Keluar mode visual':restoreLabel;button('isolate').textContent=state.isolated?'Keluar isolasi':'Isolasi';button('hide').textContent=chosen&&state.hidden.has(chosen.name)?'Show':'Hide';el('percent').textContent=state.transparency+'%';input('opacity').value=String(state.transparency);
       if(updateList)renderList();draw();
     }
-    function renderList(){const q=input('search').value.toLowerCase().trim().split(/\s+/).filter(Boolean);const filtered=subset.filter(i=>q.every(w=>reviewSearchText(i.name,i.legacyId).includes(w))).sort((a,b)=>kinds.indexOf(a.kind)-kinds.indexOf(b.kind)||displayName(a.name).localeCompare(displayName(b.name)));el('count').textContent=filtered.length+' / '+subset.length+' struktur';const list=el('list'),scroll=list.scrollTop,fragment=document.createDocumentFragment();for(const i of filtered){const row=document.createElement('div'),name=document.createElement('button'),hide=document.createElement('button');name.textContent=displayName(i.name);name.classList.toggle('selected',state.selected===i.name);name.onclick=()=>pick(i.name);hide.textContent=state.hidden.has(i.name)?'Show':'Hide';hide.onclick=()=>toggle(i.name);row.append(name,hide);fragment.append(row);}list.replaceChildren(fragment);list.scrollTop=scroll;}
-    regionSelect.onchange=()=>{const option=regionOptions.find(r=>r.id===regionSelect.value);if(!option)return;subset=items.filter(option.includes);state=select(state,null);input('search').value='';refresh();fit();notifySelection();};
+    function renderList(){const q=focused?[]:input('search').value.toLowerCase().trim().split(/\s+/).filter(Boolean);const visibleSubset=shownSubset();const filtered=visibleSubset.filter(i=>q.every(w=>reviewSearchText(i.name,i.legacyId).includes(w))).sort((a,b)=>kinds.indexOf(a.kind)-kinds.indexOf(b.kind)||displayName(a.name).localeCompare(displayName(b.name)));el('count').textContent=filtered.length+' / '+visibleSubset.length+' struktur';const list=el('list'),scroll=list.scrollTop,fragment=document.createDocumentFragment();for(const i of filtered){const row=document.createElement('div'),name=document.createElement('button'),hide=document.createElement('button');name.textContent=displayName(i.name);name.classList.toggle('selected',selectedName()===i.name);name.disabled=!!focused&&i.kind!=='muscle';name.onclick=()=>pick(i.name);hide.textContent=focused?(meshes.get(i.name)!.visible?'Hide':'Show'):state.hidden.has(i.name)?'Show':'Hide';hide.disabled=!!focused;hide.onclick=()=>toggle(i.name);row.append(name,hide);fragment.append(row);}list.replaceChildren(fragment);list.scrollTop=scroll;}
+    function clearFocus(){
+      if(!sessionAlive||!savedCamera)return;
+      const saved=savedCamera;focused=null;focusContext=[];savedCamera=null;regionSelect.value=saved.regionId;view=saved.view;
+      camera.position.copy(saved.position);controls.target.copy(saved.target);controls.minDistance=saved.min;controls.maxDistance=saved.max;controls.update();
+      refresh();notifySelection();focusChanged();
+    }
+    const refs=Object.freeze(items.map(({name,kind,legacyId})=>Object.freeze({name,kind,legacyId})));
+    const session:ViewerFocusSession=Object.freeze({modelSha256:hashes.model,structures:refs,focus(command:unknown){
+      if(!sessionAlive)return false;
+      const next=resolveFocusCommand(hashes.model,refs,command);
+      const option=next&&regionOptions.find(r=>r.id===next.regionId);
+      if(!next||!option)return false;
+      const context=items.filter(option.includes);
+      if([...next.names].some(name=>!context.some(i=>i.name===name)))return false;
+      if(!savedCamera)savedCamera={position:camera.position.clone(),target:controls.target.clone(),min:controls.minDistance,max:controls.maxDistance,view,regionId:regionSelect.value};
+      focused=next;focusContext=context.filter(i=>i.kind==='bone'||next.names.has(i.name));regionSelect.value=next.regionId;
+      refresh();fit();notifySelection();focusChanged();return true;
+    },clear:clearFocus});
+    regionSelect.onchange=()=>{if(focused)return;const option=regionOptions.find(r=>r.id===regionSelect.value);if(!option)return;subset=items.filter(option.includes);state=select(state,null);input('search').value='';refresh();fit();notifySelection();};
     input('fiber-detail').checked=false;
     const updateFiber=()=>{const enabled=input('fiber-detail').checked;for(const [name,pair] of pilotMaterials){meshes.get(name)!.material[0]=enabled?pair.detail:pair.plain;}refresh(false);};
     input('fiber-detail').onchange=updateFiber;
-    input('search').oninput=renderList;input('opacity').oninput=()=>{state.transparency=Number(input('opacity').value);refresh(false);};
-    button('hide').onclick=()=>{if(state.selected)toggle(state.selected);};button('isolate').onclick=()=>{if(state.selected){state=isolate(state,state.isolated?null:state.selected,byName.get(state.selected)!.kind);refresh();}};
-    button('restore').onclick=()=>{state=initial();refresh();notifySelection();};button('reset').onclick=fit;
+    input('search').oninput=renderList;input('opacity').oninput=()=>{if(focused)return;state.transparency=Number(input('opacity').value);refresh(false);};
+    button('hide').onclick=()=>{if(state.selected)toggle(state.selected);};button('isolate').onclick=()=>{if(!focused&&state.selected){state=isolate(state,state.isolated?null:state.selected,byName.get(state.selected)!.kind);refresh();}};
+    button('restore').onclick=()=>{if(focused){clearFocus();return;}state=initial();refresh();notifySelection();};button('reset').onclick=fit;
     for(const b of document.querySelectorAll<HTMLButtonElement>('[data-view]'))b.onclick=()=>{view=b.dataset.view!;fit();};
     button('pan').onclick=()=>{panning=!panning;button('pan').setAttribute('aria-pressed',String(panning));controls.mouseButtons.LEFT=panning?THREE.MOUSE.PAN:THREE.MOUSE.ROTATE;controls.touches.ONE=panning?THREE.TOUCH.PAN:THREE.TOUCH.ROTATE;};
     controls.addEventListener('change',draw);controls.addEventListener('start',()=>{if(subset.length>=250||subset.reduce((n,i)=>n+i.triangles,0)>=1000000){pixelRatio=Math.min(devicePixelRatio,.85);draw();}});controls.addEventListener('end',()=>{pixelRatio=Math.min(devicePixelRatio,1.5);draw();});
     const ray=new THREE.Raycaster();let down:{x:number;y:number;id:number}|null=null;renderer.domElement.addEventListener('pointerdown',e=>{down=e.isPrimary&&e.button===0?{x:e.clientX,y:e.clientY,id:e.pointerId}:null;});renderer.domElement.addEventListener('pointermove',e=>{if(down&&e.pointerId===down.id&&Math.hypot(e.clientX-down.x,e.clientY-down.y)>5)down=null;});renderer.domElement.addEventListener('pointercancel',()=>{down=null;});renderer.domElement.addEventListener('pointerup',e=>{if(!down||e.pointerId!==down.id||Math.hypot(e.clientX-down.x,e.clientY-down.y)>5||panning||e.button!==0){down=null;return;}down=null;const b=renderer.domElement.getBoundingClientRect();scene.updateMatrixWorld(true);camera.updateMatrixWorld(true);ray.setFromCamera(new THREE.Vector2(2*(e.clientX-b.left)/b.width-1,1-2*(e.clientY-b.top)/b.height),camera);const hit=ray.intersectObjects([...meshes.values()].filter(m=>m.visible),false)[0];if(hit)pick(hit.object.name);});
     renderer.domElement.addEventListener('webglcontextlost',e=>{e.preventDefault();alert('Konteks WebGL hilang. Muat ulang halaman untuk mencoba lagi.');});
-    el('review').hidden=false;el('inputs').hidden=true;observer=new ResizeObserver(resize);observer.observe(host);resize();refresh();fit();notifySelection();window.addEventListener('pagehide',e=>{if(!e.persisted)cleanup();});
+    el('review').hidden=false;el('inputs').hidden=true;observer=new ResizeObserver(resize);observer.observe(host);resize();refresh();fit();notifySelection();window.dispatchEvent(new CustomEvent<ViewerFocusSession>(VIEWER_READY_EVENT,{detail:session}));window.addEventListener('pagehide',e=>{if(!e.persisted)cleanup();});
   }catch(e){cleanup();layerCleanup();el('inputs').hidden=false;throw e;}
 }
 function layerCleanup(){el('layers').replaceChildren();el('region').replaceChildren();}
