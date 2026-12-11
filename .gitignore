@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env*
+*.glb
+*.blend
+*.obj
+*.zip
+raw-data/
+*.local
