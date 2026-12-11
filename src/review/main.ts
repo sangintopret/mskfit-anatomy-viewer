@@ -17,7 +17,7 @@ import {torsoFiberProfile} from './torsoFiberProfiles';
 import {segmentalFiberProfile,segmentalComponentPositions} from './segmentalFiberProfiles';
 import {emitViewerSelection} from './selectionBridge';
 import {createFrameScheduler} from './renderScheduler';
-import {interactionPixelRatio} from './interactionResolution';
+import {createRenderDiagnostics} from './renderDiagnostics';
 import {VIEWER_READY_EVENT,resolveFocusCommand,focusOpacity,type ResolvedFocus,type ViewerFocusSession} from './focusBridge';
 import './review.css';
 const el=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
@@ -64,6 +64,10 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
   const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=false;controls.screenSpacePanning=true;
   const ambient=new THREE.AmbientLight(0xffffff,1.8),light=new THREE.DirectionalLight(0xffffff,2.2),back=new THREE.DirectionalLight(0xffffff,1.5);light.position.set(2,3,4);back.position.set(-2,1,-3);scene.add(ambient,light,back);
   let pixelRatio=Math.min(devicePixelRatio,1.5);
+  const diagnostics=createRenderDiagnostics(window,()=>renderer.render(scene,camera),()=>({
+    drawCalls:renderer.info.render.calls,triangles:renderer.info.render.triangles,pixelRatio:renderer.getPixelRatio(),
+    bufferWidth:renderer.domElement.width,bufferHeight:renderer.domElement.height,
+  }));
   const scheduler=createFrameScheduler(
     callback=>requestAnimationFrame(callback),
     ()=>({width:host.clientWidth,height:host.clientHeight,pixelRatio}),
@@ -72,13 +76,13 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
       if(!previous||next.pixelRatio!==previous.pixelRatio)renderer.setPixelRatio(next.pixelRatio);
       if(changedSize){camera.aspect=next.width/next.height;camera.updateProjectionMatrix();renderer.setSize(next.width,next.height,false);}
     },
-    ()=>renderer.render(scene,camera),
+    diagnostics.render,
   );
   const draw=scheduler.draw;
   const meshes=new Map<string,THREE.Mesh<THREE.BufferGeometry,THREE.MeshStandardMaterial[]>>();
   const pilotMaterials=new Map<string,{plain:THREE.MeshStandardMaterial;detail:THREE.MeshStandardMaterial}>();
   let observer:ResizeObserver|undefined,sessionAlive=true;
-  const cleanup=()=>{sessionAlive=false;scheduler.dispose();observer?.disconnect();controls.dispose();const materials=new Set<THREE.Material>();for(const mesh of meshes.values()){mesh.geometry.dispose();mesh.material.forEach(m=>materials.add(m));}for(const pair of pilotMaterials.values()){materials.add(pair.plain);materials.add(pair.detail);}materials.forEach(m=>m.dispose());renderer.dispose();renderer.domElement.remove();};
+  const cleanup=()=>{sessionAlive=false;diagnostics.dispose();scheduler.dispose();observer?.disconnect();controls.dispose();const materials=new Set<THREE.Material>();for(const mesh of meshes.values()){mesh.geometry.dispose();mesh.material.forEach(m=>materials.add(m));}for(const pair of pilotMaterials.values()){materials.add(pair.plain);materials.add(pair.detail);}materials.forEach(m=>m.dispose());renderer.dispose();renderer.domElement.remove();};
   try{
     for(let i=0;i<items.length;i++){
       const item=items[i],geometry=new THREE.BufferGeometry();
@@ -158,7 +162,7 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
     button('restore').onclick=()=>{if(focused){clearFocus();return;}state=initial();refresh();notifySelection();};button('reset').onclick=fit;
     for(const b of document.querySelectorAll<HTMLButtonElement>('[data-view]'))b.onclick=()=>{view=b.dataset.view!;fit();};
     button('pan').onclick=()=>{panning=!panning;button('pan').setAttribute('aria-pressed',String(panning));controls.mouseButtons.LEFT=panning?THREE.MOUSE.PAN:THREE.MOUSE.ROTATE;controls.touches.ONE=panning?THREE.TOUCH.PAN:THREE.TOUCH.ROTATE;};
-    controls.addEventListener('change',draw);controls.addEventListener('start',()=>{const ratio=interactionPixelRatio(devicePixelRatio,subset.length,subset.reduce((n,i)=>n+i.triangles,0));if(ratio!==null){pixelRatio=ratio;draw();}});controls.addEventListener('end',()=>{pixelRatio=Math.min(devicePixelRatio,1.5);draw();});
+    controls.addEventListener('change',draw);controls.addEventListener('start',()=>{if(subset.length>=250||subset.reduce((n,i)=>n+i.triangles,0)>=1000000){pixelRatio=Math.min(devicePixelRatio,.85);draw();}});controls.addEventListener('end',()=>{pixelRatio=Math.min(devicePixelRatio,1.5);draw();});
     const ray=new THREE.Raycaster();let down:{x:number;y:number;id:number}|null=null;renderer.domElement.addEventListener('pointerdown',e=>{down=e.isPrimary&&e.button===0?{x:e.clientX,y:e.clientY,id:e.pointerId}:null;});renderer.domElement.addEventListener('pointermove',e=>{if(down&&e.pointerId===down.id&&Math.hypot(e.clientX-down.x,e.clientY-down.y)>5)down=null;});renderer.domElement.addEventListener('pointercancel',()=>{down=null;});renderer.domElement.addEventListener('pointerup',e=>{if(!down||e.pointerId!==down.id||Math.hypot(e.clientX-down.x,e.clientY-down.y)>5||panning||e.button!==0){down=null;return;}down=null;const b=renderer.domElement.getBoundingClientRect();scene.updateMatrixWorld(true);camera.updateMatrixWorld(true);ray.setFromCamera(new THREE.Vector2(2*(e.clientX-b.left)/b.width-1,1-2*(e.clientY-b.top)/b.height),camera);const hit=ray.intersectObjects([...meshes.values()].filter(m=>m.visible),false)[0];if(hit)pick(hit.object.name);});
     renderer.domElement.addEventListener('webglcontextlost',e=>{e.preventDefault();alert('Konteks WebGL hilang. Muat ulang halaman untuk mencoba lagi.');});
     el('review').hidden=false;el('inputs').hidden=true;observer=new ResizeObserver(resize);observer.observe(host);resize();refresh();fit();notifySelection();window.dispatchEvent(new CustomEvent<ViewerFocusSession>(VIEWER_READY_EVENT,{detail:session}));window.addEventListener('pagehide',e=>{if(!e.persisted)cleanup();});
