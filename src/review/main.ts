@@ -16,12 +16,18 @@ import {complexArmHandProfile,componentFiberPositions,patchComponentFiberVertex}
 import {torsoFiberProfile} from './torsoFiberProfiles';
 import {segmentalFiberProfile,segmentalComponentPositions} from './segmentalFiberProfiles';
 import {emitViewerSelection} from './selectionBridge';
+import {createFrameScheduler} from './renderScheduler';
 import './review.css';
 const el=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
 const button=(id:string)=>el<HTMLButtonElement>(id),input=(id:string)=>el<HTMLInputElement>(id);
 const labels:Record<Kind,string>={bone:'Tulang',muscle:'Otot',tendon:'Tendon',ligament:'Ligamen',fascia:'Fascia',nerve:'Saraf'};
 const colors:Record<Kind,string>={bone:'#B7A17E',muscle:'#A64A42',tendon:'#edebe4',ligament:'#C6D4D9',fascia:'#D3C3B3',nerve:'#E3C34C'};
 const regionLabels:Record<Region,string>={all:'Seluruh tubuh',head:'Kepala & leher',spine:'Tulang belakang',chest:'Dada',arm:'Lengan',hand:'Telapak tangan',pelvis:'Panggul',leg:'Tungkai',foot:'Kaki'};
+export type ReviewRegionOption={id:string;label:string;includes:(item:Pick<Item,'name'|'kind'|'region'>)=>boolean};
+export const defaultReviewRegionOptions:readonly ReviewRegionOption[]=regions.map(id=>({id,label:regionLabels[id],includes:item=>inRegion(item,id)}));
+let regionOptions=defaultReviewRegionOptions;
+// Host may supply local region choices before the model is loaded. No content travels through this API.
+export function configureReviewRegions(options:readonly ReviewRegionOption[]){regionOptions=[...options];}
 const status=el('status'),progress=el<HTMLProgressElement>('progress');
 function phase(text:string,value?:number){status.textContent=text;progress.hidden=false;if(value===undefined)progress.removeAttribute('value');else progress.value=value;}
 function read(file:File,model=false):Promise<ArrayBuffer>{return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onerror=()=>reject(Error('File tidak dapat dibaca.'));reader.onabort=()=>reject(Error('Pembacaan dibatalkan.'));reader.onprogress=e=>{if(model&&e.lengthComputable)phase('Membaca file GLB lokal...',100*e.loaded/e.total);};reader.onload=()=>resolve(reader.result as ArrayBuffer);reader.readAsArrayBuffer(file);});}
@@ -52,15 +58,25 @@ else button('load').onclick=async()=>{
 };
 async function setup(items:Item[],masks:Map<string,TendonRange[]>){
   const host=el('viewport'),scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(40,1,.001,100);
-  const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));renderer.setClearColor('#18232e');host.replaceChildren(renderer.domElement);
+  const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setClearColor('#18232e');host.replaceChildren(renderer.domElement);
   const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=false;controls.screenSpacePanning=true;
   const ambient=new THREE.AmbientLight(0xffffff,1.8),light=new THREE.DirectionalLight(0xffffff,2.2),back=new THREE.DirectionalLight(0xffffff,1.5);light.position.set(2,3,4);back.position.set(-2,1,-3);scene.add(ambient,light,back);
-  let queued=false,disposed=false;
-  const draw=()=>{if(queued||disposed)return;queued=true;requestAnimationFrame(()=>{queued=false;if(!disposed)renderer.render(scene,camera);});};
+  let pixelRatio=Math.min(devicePixelRatio,1.5);
+  const scheduler=createFrameScheduler(
+    callback=>requestAnimationFrame(callback),
+    ()=>({width:host.clientWidth,height:host.clientHeight,pixelRatio}),
+    (next,previous)=>{
+      const changedSize=!previous||next.width!==previous.width||next.height!==previous.height;
+      if(!previous||next.pixelRatio!==previous.pixelRatio)renderer.setPixelRatio(next.pixelRatio);
+      if(changedSize){camera.aspect=next.width/next.height;camera.updateProjectionMatrix();renderer.setSize(next.width,next.height,false);}
+    },
+    ()=>renderer.render(scene,camera),
+  );
+  const draw=scheduler.draw;
   const meshes=new Map<string,THREE.Mesh<THREE.BufferGeometry,THREE.MeshStandardMaterial[]>>();
   const pilotMaterials=new Map<string,{plain:THREE.MeshStandardMaterial;detail:THREE.MeshStandardMaterial}>();
   let observer:ResizeObserver|undefined;
-  const cleanup=()=>{disposed=true;observer?.disconnect();controls.dispose();const materials=new Set<THREE.Material>();for(const mesh of meshes.values()){mesh.geometry.dispose();mesh.material.forEach(m=>materials.add(m));}for(const pair of pilotMaterials.values()){materials.add(pair.plain);materials.add(pair.detail);}materials.forEach(m=>m.dispose());renderer.dispose();renderer.domElement.remove();};
+  const cleanup=()=>{scheduler.dispose();observer?.disconnect();controls.dispose();const materials=new Set<THREE.Material>();for(const mesh of meshes.values()){mesh.geometry.dispose();mesh.material.forEach(m=>materials.add(m));}for(const pair of pilotMaterials.values()){materials.add(pair.plain);materials.add(pair.detail);}materials.forEach(m=>m.dispose());renderer.dispose();renderer.domElement.remove();};
   try{
     for(let i=0;i<items.length;i++){
       const item=items[i],geometry=new THREE.BufferGeometry();
@@ -82,14 +98,14 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
       const mesh=new THREE.Mesh(geometry,materials);mesh.scale.setScalar(.001);mesh.name=item.name;scene.add(mesh);meshes.set(item.name,mesh);
       if(i%16===0||i===items.length-1){phase('Menyiapkan geometri '+(i+1)+' / '+items.length,100*(i+1)/items.length);await frame();}
     }
-    let state=initial(),region:Region='all',subset=items,view='front',panning=false;
+    let state=initial(),subset=items,view='front',panning=false;
     const byName=new Map(items.map(i=>[i.name,i]));
     const notifySelection=()=>emitViewerSelection(window,hashes.model,state.selected?byName.get(state.selected)!:null);
-    const resize=()=>{const w=host.clientWidth,h=host.clientHeight;if(!w||!h)return;camera.aspect=w/h;camera.updateProjectionMatrix();renderer.setSize(w,h,false);draw();};
-    const fit=()=>{const box=new THREE.Box3();for(const i of subset){const m=meshes.get(i.name)!;m.updateMatrixWorld(true);box.union(m.geometry.boundingBox!.clone().applyMatrix4(m.matrixWorld));}const center=box.getCenter(new THREE.Vector3()),radius=box.getSize(new THREE.Vector3()).length()/2;const vectors:Record<string,THREE.Vector3>={front:new THREE.Vector3(0,0,1),back:new THREE.Vector3(0,0,-1),left:new THREE.Vector3(1,0,0),right:new THREE.Vector3(-1,0,0)};const fov=Math.min(THREE.MathUtils.degToRad(40),2*Math.atan(Math.tan(THREE.MathUtils.degToRad(20))*camera.aspect));camera.position.copy(center).addScaledVector(vectors[view],radius/Math.sin(fov/2)*1.08);controls.target.copy(center);controls.minDistance=radius*.12;controls.maxDistance=radius*12;controls.update();draw();};
+    const resize=draw;
+    const fit=()=>{const box=new THREE.Box3();for(const i of subset){const m=meshes.get(i.name)!;m.updateMatrixWorld(true);box.union(m.geometry.boundingBox!.clone().applyMatrix4(m.matrixWorld));}const center=box.getCenter(new THREE.Vector3()),radius=box.getSize(new THREE.Vector3()).length()/2;const vectors:Record<string,THREE.Vector3>={front:new THREE.Vector3(0,0,1),back:new THREE.Vector3(0,0,-1),left:new THREE.Vector3(1,0,0),right:new THREE.Vector3(-1,0,0)};const aspect=host.clientWidth>0&&host.clientHeight>0?host.clientWidth/host.clientHeight:camera.aspect;const fov=Math.min(THREE.MathUtils.degToRad(40),2*Math.atan(Math.tan(THREE.MathUtils.degToRad(20))*aspect));camera.position.copy(center).addScaledVector(vectors[view],radius/Math.sin(fov/2)*1.08);controls.target.copy(center);controls.minDistance=radius*.12;controls.maxDistance=radius*12;controls.update();draw();};
     const layerHost=el('layers');
     for(const kind of kinds){const l=document.createElement('label'),check=document.createElement('input'),swatch=document.createElement('span'),caption=document.createElement('span');check.type='checkbox';check.checked=true;check.id='layer-'+kind;swatch.style.background=colors[kind];caption.style.width='auto';caption.id='count-'+kind;l.append(check,swatch,caption);layerHost.append(l);check.onchange=()=>{if(check.checked)state.layers.add(kind);else state.layers.delete(kind);refresh();};}
-    const regionSelect=el<HTMLSelectElement>('region');for(const r of regions){const opt=document.createElement('option');opt.value=r;opt.textContent=regionLabels[r];regionSelect.append(opt);}
+    const regionSelect=el<HTMLSelectElement>('region');for(const option of regionOptions){const opt=document.createElement('option');opt.value=option.id;opt.textContent=option.label;regionSelect.append(opt);}
     function pick(name:string|null){state=select(state,name,name?byName.get(name)!.kind:null);refresh();notifySelection();}
     function toggle(name:string){if(state.hidden.has(name))state.hidden.delete(name);else state.hidden.add(name);refresh();}
     function refresh(updateList=true){
@@ -101,7 +117,7 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
       if(updateList)renderList();draw();
     }
     function renderList(){const q=input('search').value.toLowerCase().trim().split(/\s+/).filter(Boolean);const filtered=subset.filter(i=>q.every(w=>reviewSearchText(i.name,i.legacyId).includes(w))).sort((a,b)=>kinds.indexOf(a.kind)-kinds.indexOf(b.kind)||displayName(a.name).localeCompare(displayName(b.name)));el('count').textContent=filtered.length+' / '+subset.length+' struktur';const list=el('list'),scroll=list.scrollTop,fragment=document.createDocumentFragment();for(const i of filtered){const row=document.createElement('div'),name=document.createElement('button'),hide=document.createElement('button');name.textContent=displayName(i.name);name.classList.toggle('selected',state.selected===i.name);name.onclick=()=>pick(i.name);hide.textContent=state.hidden.has(i.name)?'Show':'Hide';hide.onclick=()=>toggle(i.name);row.append(name,hide);fragment.append(row);}list.replaceChildren(fragment);list.scrollTop=scroll;}
-    regionSelect.onchange=()=>{region=regionSelect.value as Region;subset=items.filter(i=>inRegion(i,region));state=select(state,null);input('search').value='';refresh();fit();notifySelection();};
+    regionSelect.onchange=()=>{const option=regionOptions.find(r=>r.id===regionSelect.value);if(!option)return;subset=items.filter(option.includes);state=select(state,null);input('search').value='';refresh();fit();notifySelection();};
     input('fiber-detail').checked=false;
     const updateFiber=()=>{const enabled=input('fiber-detail').checked;for(const [name,pair] of pilotMaterials){meshes.get(name)!.material[0]=enabled?pair.detail:pair.plain;}refresh(false);};
     input('fiber-detail').onchange=updateFiber;
@@ -110,7 +126,7 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
     button('restore').onclick=()=>{state=initial();refresh();notifySelection();};button('reset').onclick=fit;
     for(const b of document.querySelectorAll<HTMLButtonElement>('[data-view]'))b.onclick=()=>{view=b.dataset.view!;fit();};
     button('pan').onclick=()=>{panning=!panning;button('pan').setAttribute('aria-pressed',String(panning));controls.mouseButtons.LEFT=panning?THREE.MOUSE.PAN:THREE.MOUSE.ROTATE;controls.touches.ONE=panning?THREE.TOUCH.PAN:THREE.TOUCH.ROTATE;};
-    controls.addEventListener('change',draw);controls.addEventListener('start',()=>{if(subset.length>=250||subset.reduce((n,i)=>n+i.triangles,0)>=1000000){renderer.setPixelRatio(Math.min(devicePixelRatio,.85));resize();}});controls.addEventListener('end',()=>{renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));resize();});
+    controls.addEventListener('change',draw);controls.addEventListener('start',()=>{if(subset.length>=250||subset.reduce((n,i)=>n+i.triangles,0)>=1000000){pixelRatio=Math.min(devicePixelRatio,.85);draw();}});controls.addEventListener('end',()=>{pixelRatio=Math.min(devicePixelRatio,1.5);draw();});
     const ray=new THREE.Raycaster();let down:{x:number;y:number;id:number}|null=null;renderer.domElement.addEventListener('pointerdown',e=>{down=e.isPrimary&&e.button===0?{x:e.clientX,y:e.clientY,id:e.pointerId}:null;});renderer.domElement.addEventListener('pointermove',e=>{if(down&&e.pointerId===down.id&&Math.hypot(e.clientX-down.x,e.clientY-down.y)>5)down=null;});renderer.domElement.addEventListener('pointercancel',()=>{down=null;});renderer.domElement.addEventListener('pointerup',e=>{if(!down||e.pointerId!==down.id||Math.hypot(e.clientX-down.x,e.clientY-down.y)>5||panning||e.button!==0){down=null;return;}down=null;const b=renderer.domElement.getBoundingClientRect();scene.updateMatrixWorld(true);camera.updateMatrixWorld(true);ray.setFromCamera(new THREE.Vector2(2*(e.clientX-b.left)/b.width-1,1-2*(e.clientY-b.top)/b.height),camera);const hit=ray.intersectObjects([...meshes.values()].filter(m=>m.visible),false)[0];if(hit)pick(hit.object.name);});
     renderer.domElement.addEventListener('webglcontextlost',e=>{e.preventDefault();alert('Konteks WebGL hilang. Muat ulang halaman untuk mencoba lagi.');});
     el('review').hidden=false;el('inputs').hidden=true;observer=new ResizeObserver(resize);observer.observe(host);resize();refresh();fit();notifySelection();window.addEventListener('pagehide',e=>{if(!e.persisted)cleanup();});
