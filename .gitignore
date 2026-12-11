@@ -7,3 +7,20 @@ dist/
 *.zip
 raw-data/
 *.local
+
+# Local anatomical datasets and provenance exports
+*.gltf
+*.bin
+*.fbx
+*.stl
+*.blend1
+*.7z
+*.tar
+*.tar.gz
+**/report.json
+**/zanatomy-catalog.json
+**/tendon-materials.json
+assets/
+public/
+*.pem
+*.key
