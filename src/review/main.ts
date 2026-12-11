@@ -18,6 +18,7 @@ import {segmentalFiberProfile,segmentalComponentPositions} from './segmentalFibe
 import {emitViewerSelection} from './selectionBridge';
 import {createFrameScheduler} from './renderScheduler';
 import {createRenderDiagnostics} from './renderDiagnostics';
+import {canChangeReviewAtlas,reviewAtlasSubset,VIEWER_ATLAS_MODE_EVENT,type ReviewAtlasMode} from './atlasMode';
 import {VIEWER_READY_EVENT,resolveFocusCommand,focusOpacity,type ResolvedFocus,type ViewerFocusSession} from './focusBridge';
 import './review.css';
 const el=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
@@ -105,6 +106,9 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
       if(i%16===0||i===items.length-1){phase('Menyiapkan geometri '+(i+1)+' / '+items.length,100*(i+1)/items.length);await frame();}
     }
     let state=initial(),subset=items,view='front',panning=false;
+    let atlasMode:ReviewAtlasMode='mixed';
+    const atlasSelect=document.getElementById('atlas-mode') as HTMLSelectElement|null;
+    if(atlasSelect)atlasSelect.value=atlasMode;
     const byName=new Map(items.map(i=>[i.name,i]));
     let focused:ResolvedFocus|null=null,focusContext:Item[]=[];
     let savedCamera:{position:THREE.Vector3;target:THREE.Vector3;min:number;max:number;view:string;regionId:string}|null=null;
@@ -116,7 +120,7 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
     const resize=draw;
     const fit=()=>{const box=new THREE.Box3();for(const i of (focused?items.filter(i=>focused!.names.has(i.name)):subset)){const m=meshes.get(i.name)!;m.updateMatrixWorld(true);box.union(m.geometry.boundingBox!.clone().applyMatrix4(m.matrixWorld));}const center=box.getCenter(new THREE.Vector3()),radius=box.getSize(new THREE.Vector3()).length()/2;const vectors:Record<string,THREE.Vector3>={front:new THREE.Vector3(0,0,1),back:new THREE.Vector3(0,0,-1),left:new THREE.Vector3(1,0,0),right:new THREE.Vector3(-1,0,0)};const aspect=host.clientWidth>0&&host.clientHeight>0?host.clientWidth/host.clientHeight:camera.aspect;const fov=Math.min(THREE.MathUtils.degToRad(40),2*Math.atan(Math.tan(THREE.MathUtils.degToRad(20))*aspect));camera.position.copy(center).addScaledVector(vectors[view],radius/Math.sin(fov/2)*1.08);controls.target.copy(center);controls.minDistance=radius*.12;controls.maxDistance=radius*12;controls.update();draw();};
     const layerHost=el('layers');
-    for(const kind of kinds){const l=document.createElement('label'),check=document.createElement('input'),swatch=document.createElement('span'),caption=document.createElement('span');check.type='checkbox';check.checked=true;check.id='layer-'+kind;swatch.style.background=colors[kind];caption.style.width='auto';caption.id='count-'+kind;l.append(check,swatch,caption);layerHost.append(l);check.onchange=()=>{if(focused)return;if(check.checked)state.layers.add(kind);else state.layers.delete(kind);refresh();};}
+    for(const kind of kinds){const l=document.createElement('label'),check=document.createElement('input'),swatch=document.createElement('span'),caption=document.createElement('span');check.type='checkbox';check.checked=true;check.id='layer-'+kind;swatch.style.background=colors[kind];caption.style.width='auto';caption.id='count-'+kind;l.append(check,swatch,caption);layerHost.append(l);check.onchange=()=>{if(focused||atlasMode==='skeleton')return;if(check.checked)state.layers.add(kind);else state.layers.delete(kind);refresh();};}
     const regionSelect=el<HTMLSelectElement>('region');for(const option of regionOptions){const opt=document.createElement('option');opt.value=option.id;opt.textContent=option.label;regionSelect.append(opt);}
     function pick(name:string|null){
       if(focused){if(name&&!focused.names.has(name))return;focused={...focused,primary:name};}
@@ -128,10 +132,10 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
     function refresh(updateList=true){
       const visibleSubset=shownSubset(),chosenName=selectedName();
       const active=new Set(visibleSubset.map(i=>i.name));for(const item of items){const m=meshes.get(item.name)!,alpha=active.has(item.name)?(focused?focusOpacity(item,focused,state.layers.has('bone'),state.hidden):opacity(item,state)):0;m.visible=alpha>0;for(const [index,mat] of m.material.entries()){mat.opacity=alpha;mat.color.set(index===1?colors.tendon:chosenName===item.name?'#ffcb50':focused?.names.has(item.name)?'#4bb8b0':colors[item.kind]);const transparent=alpha>0&&alpha<1;if(mat.transparent!==transparent){mat.transparent=transparent;mat.depthWrite=!transparent;mat.needsUpdate=true;}}}
-      for(const k of kinds){const layer=input('layer-'+k);layer.checked=focused?(k==='muscle'||k==='bone'&&state.layers.has(k)):state.layers.has(k);layer.disabled=!!focused;el('count-'+k).textContent=labels[k]+' ('+visibleSubset.filter(i=>i.kind===k).length+')';}
+      for(const k of kinds){const layer=input('layer-'+k);layer.checked=focused?(k==='muscle'||k==='bone'&&state.layers.has(k)):state.layers.has(k);layer.disabled=!!focused||atlasMode==='skeleton';el('count-'+k).textContent=labels[k]+' ('+visibleSubset.filter(i=>i.kind===k).length+')';}
       const chosen=chosenName?byName.get(chosenName):undefined;el('selection').textContent=chosen?displayName(chosen.name):'Pilih struktur';el('detail').textContent=chosen?labels[chosen.kind]+' | '+reviewIdentityText(chosen.name,chosen.legacyId)+' | '+(meshes.get(chosen.name)!.visible?'Terlihat':'Tidak terlihat'):'';
       el('fiber-status').textContent=chosen?(pilotMaterials.has(chosen.name)?'Otot ini termasuk uji serat visual.':'Otot/struktur ini belum memakai material serat uji.'):'Uji pada '+pilotMaterials.size+' mesh otot kanan/kiri.';
-      button('isolate').disabled=!!focused||!chosen;button('hide').disabled=!!focused||!chosen;regionSelect.disabled=!!focused;input('search').disabled=!!focused;input('opacity').disabled=!!focused;button('restore').textContent=focused?'Keluar mode visual':restoreLabel;button('isolate').textContent=state.isolated?'Keluar isolasi':'Isolasi';button('hide').textContent=chosen&&state.hidden.has(chosen.name)?'Show':'Hide';el('percent').textContent=state.transparency+'%';input('opacity').value=String(state.transparency);
+      button('isolate').disabled=!!focused||!chosen;button('hide').disabled=!!focused||!chosen;regionSelect.disabled=!!focused;if(atlasSelect)atlasSelect.disabled=!!focused;input('search').disabled=!!focused;input('opacity').disabled=!!focused||atlasMode==='skeleton';button('restore').textContent=focused?'Keluar mode visual':restoreLabel;button('isolate').textContent=state.isolated?'Keluar isolasi':'Isolasi';button('hide').textContent=chosen&&state.hidden.has(chosen.name)?'Show':'Hide';el('percent').textContent=state.transparency+'%';input('opacity').value=String(state.transparency);
       if(updateList)renderList();draw();
     }
     function renderList(){const q=focused?[]:input('search').value.toLowerCase().trim().split(/\s+/).filter(Boolean);const visibleSubset=shownSubset();const filtered=visibleSubset.filter(i=>q.every(w=>reviewSearchText(i.name,i.legacyId).includes(w))).sort((a,b)=>kinds.indexOf(a.kind)-kinds.indexOf(b.kind)||displayName(a.name).localeCompare(displayName(b.name)));el('count').textContent=filtered.length+' / '+visibleSubset.length+' struktur';const list=el('list'),scroll=list.scrollTop,fragment=document.createDocumentFragment();for(const i of filtered){const row=document.createElement('div'),name=document.createElement('button'),hide=document.createElement('button');name.textContent=displayName(i.name);name.classList.toggle('selected',selectedName()===i.name);name.disabled=!!focused&&i.kind!=='muscle';name.onclick=()=>pick(i.name);hide.textContent=focused?(meshes.get(i.name)!.visible?'Hide':'Show'):state.hidden.has(i.name)?'Show':'Hide';hide.disabled=!!focused;hide.onclick=()=>toggle(i.name);row.append(name,hide);fragment.append(row);}list.replaceChildren(fragment);list.scrollTop=scroll;}
@@ -143,7 +147,7 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
     }
     const refs=Object.freeze(items.map(({name,kind,legacyId})=>Object.freeze({name,kind,legacyId})));
     const session:ViewerFocusSession=Object.freeze({modelSha256:hashes.model,structures:refs,focus(command:unknown){
-      if(!sessionAlive)return false;
+      if(!sessionAlive||atlasMode==='skeleton')return false;
       const next=resolveFocusCommand(hashes.model,refs,command);
       const option=next&&regionOptions.find(r=>r.id===next.regionId);
       if(!next||!option)return false;
@@ -153,11 +157,21 @@ async function setup(items:Item[],masks:Map<string,TendonRange[]>){
       focused=next;focusContext=context.filter(i=>i.kind==='bone'||next.names.has(i.name));regionSelect.value=next.regionId;
       refresh();fit();notifySelection();focusChanged();return true;
     },clear:clearFocus});
-    regionSelect.onchange=()=>{if(focused)return;const option=regionOptions.find(r=>r.id===regionSelect.value);if(!option)return;subset=items.filter(option.includes);state=select(state,null);input('search').value='';refresh();fit();notifySelection();};
+    regionSelect.onchange=()=>{if(focused)return;const option=regionOptions.find(r=>r.id===regionSelect.value);if(!option)return;subset=reviewAtlasSubset(items,option.includes,atlasMode);state=select(state,null);input('search').value='';refresh();fit();notifySelection();};
+    if(atlasSelect)atlasSelect.onchange=()=>{
+      const next=atlasSelect.value,option=regionOptions.find(r=>r.id===regionSelect.value);
+      if(!sessionAlive||!option||!canChangeReviewAtlas(atlasMode,next,!!focused)){atlasSelect.value=atlasMode;return;}
+      const nextSubset=reviewAtlasSubset(items,option.includes,next);
+      if(!nextSubset.length){atlasSelect.value=atlasMode;return;}
+      atlasMode=next;subset=nextSubset;state=initial();input('search').value='';
+      el('review').dataset.atlasMode=atlasMode;
+      refresh();fit();notifySelection();
+      window.dispatchEvent(new CustomEvent(VIEWER_ATLAS_MODE_EVENT,{detail:atlasMode}));
+    };
     input('fiber-detail').checked=false;
     const updateFiber=()=>{const enabled=input('fiber-detail').checked;for(const [name,pair] of pilotMaterials){meshes.get(name)!.material[0]=enabled?pair.detail:pair.plain;}refresh(false);};
     input('fiber-detail').onchange=updateFiber;
-    input('search').oninput=renderList;input('opacity').oninput=()=>{if(focused)return;state.transparency=Number(input('opacity').value);refresh(false);};
+    input('search').oninput=renderList;input('opacity').oninput=()=>{if(focused||atlasMode==='skeleton')return;state.transparency=Number(input('opacity').value);refresh(false);};
     button('hide').onclick=()=>{if(state.selected)toggle(state.selected);};button('isolate').onclick=()=>{if(!focused&&state.selected){state=isolate(state,state.isolated?null:state.selected,byName.get(state.selected)!.kind);refresh();}};
     button('restore').onclick=()=>{if(focused){clearFocus();return;}state=initial();refresh();notifySelection();};button('reset').onclick=fit;
     for(const b of document.querySelectorAll<HTMLButtonElement>('[data-view]'))b.onclick=()=>{view=b.dataset.view!;fit();};
